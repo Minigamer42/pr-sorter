@@ -5,6 +5,7 @@ import { externalSorterSources } from './externalSorterSources';
 import { sorters } from './sorters.generated';
 import type { ExternalSorterSource, SorterIndexEntry } from './types';
 import { libraryHref } from '../app/libraryRouting';
+import { isSorterArchived, setSorterArchived } from './sorterArchive';
 
 type SorterIndexCatalog = {
     sorters: LegacyCatalogSorterIndexEntry[];
@@ -72,6 +73,14 @@ const externalProgressRequestTimeoutMs = 5000;
 export function SorterIndex() {
     const [externalSorters, setExternalSorters] = useState<SorterIndexEntry[]>([]);
     const [selectedTags, setSelectedTags] = useState<string[]>([]);
+    const [, setArchiveRevision] = useState(0);
+    const [archiveError, setArchiveError] = useState('');
+
+    useEffect(() => {
+        const refresh = () => setArchiveRevision((revision) => revision + 1);
+        window.addEventListener('storage', refresh);
+        return () => window.removeEventListener('storage', refresh);
+    }, []);
 
     useEffect(() => {
         document.title = 'PR Sorters';
@@ -104,14 +113,26 @@ export function SorterIndex() {
 
     const allSorters = [...sorters, ...externalSorters].filter((sorter) => sorter.hide !== true);
     const allTags = collectTags(allSorters);
-    const visibleSorters = selectedTags.length
+    const matchingSorters = selectedTags.length
         ? allSorters.filter((sorter) => hasSelectedTags(sorter, selectedTags))
         : allSorters;
+    const archivedSorters = matchingSorters.filter((sorter) => isSorterArchived(sorter));
+    const visibleSorters = matchingSorters.filter((sorter) => !isSorterArchived(sorter));
     const statusGroups = groupSorterEntries(visibleSorters, true);
     const primaryGroups = statusGroups.filter((group) => group.title === 'Started' || group.title === 'Active');
     const primarySorterSet = new Set(primaryGroups.flatMap((group) => group.sorters));
     const remainingSorters = visibleSorters.filter((sorter) => !primarySorterSet.has(sorter));
     const sorterGroups = groupSorters(remainingSorters);
+
+    function changeArchive(sorter: SorterIndexEntry, archived: boolean): void {
+        try {
+            setSorterArchived(sorter, archived);
+            setArchiveError('');
+            setArchiveRevision((revision) => revision + 1);
+        } catch {
+            setArchiveError('Could not save this change. Check that browser storage is available and try again.');
+        }
+    }
 
     function toggleTag(tag: string): void {
         setSelectedTags((currentTags) =>
@@ -156,12 +177,13 @@ export function SorterIndex() {
                             })}
                         </div>
                     ) : null}
+                    {archiveError ? <p role="alert">{archiveError}</p> : null}
                     {visibleSorters.length ? (
                         <div className="sorter-index-sections">
                             {primaryGroups.map((group) => (
                                 <section className="sorter-index-section" key={`status:${group.title}`}>
                                     <h2 className="sorter-index-section__title">{group.title}</h2>
-                                    <SorterGrid sorters={group.sorters} showCollection/>
+                                    <SorterGrid sorters={group.sorters} showCollection onArchiveChange={changeArchive}/>
                                 </section>
                             ))}
                             {sorterGroups.map((group) => (
@@ -180,15 +202,22 @@ export function SorterIndex() {
                                             {subgroup.title !== 'Past' ? (
                                                 <h3 className="sorter-index-subsection__title">{subgroup.title}</h3>
                                             ) : null}
-                                            <SorterGrid sorters={subgroup.sorters}/>
+                                            <SorterGrid sorters={subgroup.sorters} onArchiveChange={changeArchive}/>
                                         </section>
                                     ))}
                                 </section>
                             ))}
                         </div>
                     ) : (
-                        <p className="sorter-index-empty">No sorters match the selected tags.</p>
+                        <p className="sorter-index-empty">{archivedSorters.length ? 'All matching sorters are archived.' : 'No sorters match the selected tags.'}</p>
                     )}
+                    {archivedSorters.length ? (
+                        <details className="sorter-index-archived">
+                            <summary>Archived ({archivedSorters.length})</summary>
+                            <p className="sorter-index-empty">Saved progress is kept. Restore a sorter to bring it back to the overview.</p>
+                            <SorterGrid sorters={archivedSorters} showCollection archived onArchiveChange={changeArchive}/>
+                        </details>
+                    ) : null}
                 </>
             ) : (
                 <p className="sorter-index-empty">No sorters have been published yet.</p>
@@ -197,13 +226,20 @@ export function SorterIndex() {
     );
 }
 
-function SorterGrid({sorters, showCollection = false}: { sorters: SorterIndexDisplayEntry[]; showCollection?: boolean }) {
+type SorterArchiveProps = {
+    archived?: boolean;
+    onArchiveChange: (sorter: SorterIndexEntry, archived: boolean) => void;
+};
+
+function SorterGrid({sorters, showCollection = false, archived = false, onArchiveChange}: SorterArchiveProps & { sorters: SorterIndexDisplayEntry[]; showCollection?: boolean }) {
     return (
         <div className="sorter-index-grid">
             {sorters.map((sorter) => (
                 <SorterCard
                     sorter={sorter}
                     showCollection={showCollection}
+                    archived={archived}
+                    onArchiveChange={onArchiveChange}
                     key={`${sorter.sourceTitle ?? 'local'}:${sorter.slug}:${sorter.url ?? ''}`}
                 />
             ))}
@@ -211,41 +247,54 @@ function SorterGrid({sorters, showCollection = false}: { sorters: SorterIndexDis
     );
 }
 
-function SorterCard({sorter, showCollection = false}: { sorter: SorterIndexDisplayEntry; showCollection?: boolean }) {
+function SorterCard({sorter, showCollection = false, archived = false, onArchiveChange}: SorterArchiveProps & { sorter: SorterIndexDisplayEntry; showCollection?: boolean }) {
     const href = externalSorterCardHref(sorter) ?? sorter.url ?? `${sorter.slug}/`;
     const iconUrl = sorter.iconUrl ?? `${sorter.slug}/customize/favicon.ico`;
     const progress = sorter.progress ?? loadSorterProgress(sorterWithEffectiveStoragePrefix(sorter));
     const deadline = formatDeadline(sorter.deadline);
 
     return (
-        <a className="sorter-index-card" href={href}>
-            <img className="sorter-index-card__icon" src={iconUrl} alt=""/>
-            <div className="sorter-index-card__body">
-                {showCollection ? (
-                    <span className="sorter-index-card__collection">{sorter.sourceTitle ?? 'This Collection'}</span>
-                ) : null}
-                <h3>{sorter.title}</h3>
-                <p>{sorter.description}</p>
-                {deadline ? (
-                    <div className={`sorter-index-card__deadline sorter-index-card__deadline--${deadline.kind}`}>
-                        <span className="sorter-index-card__deadline-label">Deadline</span>
-                        <time dateTime={deadline.iso}>{deadline.absolute}</time>
-                        <span>{deadline.relative}</span>
-                    </div>
-                ) : null}
-                {progress ? (
-                    <div className="sorter-index-card__progress" aria-label={`${progress.label}: ${progress.percent}%`}>
-                        <div className="sorter-index-card__progress-header">
-                            <span>{progress.label}</span>
-                            <span>{progress.percent}%</span>
+        <div className="sorter-index-card-container">
+            <a className="sorter-index-card" href={href}>
+                <img className="sorter-index-card__icon" src={iconUrl} alt=""/>
+                <div className="sorter-index-card__body">
+                    {showCollection ? (
+                        <span className="sorter-index-card__collection">{sorter.sourceTitle ?? 'This Collection'}</span>
+                    ) : null}
+                    <h3>{sorter.title}</h3>
+                    <p>{sorter.description}</p>
+                    {deadline ? (
+                        <div className={`sorter-index-card__deadline sorter-index-card__deadline--${deadline.kind}`}>
+                            <span className="sorter-index-card__deadline-label">Deadline</span>
+                            <time dateTime={deadline.iso}>{deadline.absolute}</time>
+                            <span>{deadline.relative}</span>
                         </div>
-                        <div className="sorter-index-card__progress-track">
-                            <div className="sorter-index-card__progress-fill" style={{width: `${progress.percent}%`}}/>
+                    ) : null}
+                    {progress ? (
+                        <div className="sorter-index-card__progress" aria-label={`${progress.label}: ${progress.percent}%`}>
+                            <div className="sorter-index-card__progress-header">
+                                <span>{progress.label}</span>
+                                <span>{progress.percent}%</span>
+                            </div>
+                            <div className="sorter-index-card__progress-track">
+                                <div className="sorter-index-card__progress-fill" style={{width: `${progress.percent}%`}}/>
+                            </div>
                         </div>
-                    </div>
-                ) : null}
-            </div>
-        </a>
+                    ) : null}
+                </div>
+            </a>
+            {archived || progress?.kind === 'in-progress' ? (
+                <button
+                    className="sorter-index-archive-action"
+                    type="button"
+                    aria-label={`${archived ? 'Restore' : 'Archive'} ${sorter.title}`}
+                    title={archived ? 'Return this sorter to the overview' : 'Put this sorter aside and keep saved progress'}
+                    onClick={() => onArchiveChange(sorter, !archived)}
+                >
+                    {archived ? 'Restore' : 'Archive'}
+                </button>
+            ) : null}
+        </div>
     );
 }
 
