@@ -153,7 +153,7 @@ export const songList = [
         'name': '"Jounetsu" by Hummingbird',
         'video': 'https://naedist.animemusicquiz.com/151cas.webm',
         'mp3': null,
-        'full': 'https://www.youtube.com/watch?v=ocfttfQ8Vv4'
+        'full': 'https://www.youtube.com/watch?v=eEXDaoZtO1A'
     },
     {
         'id': 20,
